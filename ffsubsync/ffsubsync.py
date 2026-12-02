@@ -886,6 +886,8 @@ def add_main_args_for_cli(parser: argparse.ArgumentParser) -> None:
             "the reference MKV as the sync reference instead of audio VAD. "
             "Optionally specify the stream (leading `0:` is optional, e.g. `s:0` or `3`). "
             "Omit the value to auto-detect the first hdmv_pgs_subtitle track. "
+            "Indexed Matroska tracks use Cues when the index covers every packet; "
+            "other tracks use ffprobe. "
             "Example: `ffs ref.mkv -i in.srt -o out.srt --pgs-ref-stream` (auto) "
             "or `ffs ref.mkv -i in.srt -o out.srt --pgs-ref-stream s:2` (explicit)."
         ),

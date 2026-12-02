@@ -8,8 +8,9 @@ import re
 import subprocess
 import sys
 import tempfile
+import zlib
 from datetime import timedelta
-from typing import cast, Callable, Dict, List, NamedTuple, Optional, Tuple, Union
+from typing import cast, Callable, Dict, Iterable, Iterator, List, NamedTuple, Optional, Tuple, Union
 
 import ffmpeg
 import numpy as np
@@ -28,6 +29,7 @@ from ffsubsync.constants import (
 )
 from ffsubsync.ffmpeg_utils import ffmpeg_bin_path, subprocess_args
 from ffsubsync.generic_subtitles import GenericSubtitle
+from ffsubsync.matroska_pgs import MatroskaIndexError, PgsPacket, read_pgs_packets
 from ffsubsync.sklearn_shim import TransformerMixin
 from ffsubsync.sklearn_shim import Pipeline
 from ffsubsync.subtitle_parser import make_subtitle_parser
@@ -1120,14 +1122,11 @@ def _get_pgs_timings_via_ffprobe(
     except Exception:
         return None
 
-    results: List[Tuple[float, float]] = []
-    # pts_time of a show packet whose duration_time was "N/A", still
-    # awaiting a clear packet to close it. At most one is tracked at a time:
-    # a new show packet (of either representation) discards whatever was
-    # previously pending rather than carrying it forward or guessing.
-    pending_show_pts: Optional[float] = None
+    return _pair_pgs_packets(_pgs_probe_packets(probe_data.get("packets", [])))
 
-    for packet in probe_data.get("packets", []):
+
+def _pgs_probe_packets(packets: Iterable[Dict[str, str]]) -> Iterator[PgsPacket]:
+    for packet in packets:
         pts_time_str = packet.get("pts_time")
         # ffprobe's JSON writer omits duration_time entirely when it's
         # unavailable (rather than writing "N/A", as its text writers do),
@@ -1140,9 +1139,18 @@ def _get_pgs_timings_via_ffprobe(
         try:
             pts_time = float(pts_time_str)
             size = int(size_str)
+            duration = None
+            if size > _PGS_CLEAR_EVENT_MAX_SIZE_BYTES and duration_time_str != "N/A":
+                duration = float(duration_time_str)
         except ValueError:
             continue
+        yield pts_time, duration, size
 
+
+def _pair_pgs_packets(packets: Iterable[PgsPacket]) -> Optional[List[Tuple[float, float]]]:
+    results: List[Tuple[float, float]] = []
+    pending_show_pts: Optional[float] = None
+    for pts_time, duration, size in packets:
         if size <= _PGS_CLEAR_EVENT_MAX_SIZE_BYTES:
             # Clear event: never produces an interval of its own. Its only
             # role is to close a pending N/A-duration show, if any. Its own
@@ -1154,25 +1162,37 @@ def _get_pgs_timings_via_ffprobe(
             continue
 
         # Show event.
-        if duration_time_str == "N/A":
+        if duration is None:
             # Becomes the new pending show, superseding (discarding) any
             # earlier pending show that was never closed by a clear packet.
             pending_show_pts = pts_time
             continue
 
-        try:
-            duration_time = float(duration_time_str)
-        except ValueError:
-            continue
-
         # A numeric-duration show also supersedes any still-pending
         # N/A-duration show from earlier in the stream.
         pending_show_pts = None
-        results.append((pts_time, pts_time + duration_time))
+        results.append((pts_time, pts_time + duration))
 
     if not results:
         return None
     return results
+
+
+def _get_pgs_timings(
+    fname: str, stream: str, ffmpeg_path: Optional[str], gui_mode: bool
+) -> Optional[List[Tuple[float, float]]]:
+    match = re.fullmatch(r"0:s:(0|[1-9][0-9]{0,8})", stream)
+    if match is not None and str(fname).lower().endswith((".mkv", ".mks", ".mka", ".mk3d")):
+        try:
+            packets = read_pgs_packets(fname, int(match[1]))
+        except (OSError, MatroskaIndexError, zlib.error) as exc:
+            logger.debug("could not read PGS from Matroska Cues: %s", exc)
+        else:
+            timings = _pair_pgs_packets(packets)
+            if timings is not None:
+                logger.info("read %d PGS packets through Matroska Cues", len(packets))
+                return timings
+    return _get_pgs_timings_via_ffprobe(fname, stream, ffmpeg_path, gui_mode)
 
 
 class PGSSpeechTransformer(TransformerMixin, ComputeSpeechFrameBoundariesMixin):
@@ -1185,8 +1205,8 @@ class PGSSpeechTransformer(TransformerMixin, ComputeSpeechFrameBoundariesMixin):
     we can recover *when* each caption is on screen without decoding the bitmaps
     or parsing the raw SUP/PCS binary at all.
 
-    This transformer reads those per-packet timings via ``ffprobe`` (see
-    :func:`_get_pgs_timings_via_ffprobe`). Depending on how the file was muxed, a
+    This transformer reads those per-packet timings through Matroska Cues when
+    they cover the selected track, with ``ffprobe`` as the fallback. A
     caption's end time comes either directly from its own packet's numeric
     duration, or -- for encoders that report ``duration_time=N/A`` for every
     packet -- from the pts_time of the tiny "clear" packet that follows it and
@@ -1238,9 +1258,7 @@ class PGSSpeechTransformer(TransformerMixin, ComputeSpeechFrameBoundariesMixin):
                 stream = "0:" + stream
 
         logger.info("reading PGS timings for stream %s from %s...", stream, fname)
-        timings = _get_pgs_timings_via_ffprobe(
-            fname, stream, self.ffmpeg_path, self.gui_mode
-        )
+        timings = _get_pgs_timings(fname, stream, self.ffmpeg_path, self.gui_mode)
         if timings is None:
             raise ValueError(
                 "Failed to get PGS timings via ffprobe for stream {} from {}. "
